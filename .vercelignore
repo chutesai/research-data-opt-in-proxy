@@ -1,0 +1,18 @@
+# Local-only / build artifacts — never needed in the Vercel deployment bundle.
+.venv
+venv
+__pycache__
+.pytest_cache
+.mypy_cache
+.coverage
+coverage.xml
+htmlcov
+tmp
+exports
+tests
+node_modules
+.git
+*.pyc
+.env
+.env.*
+!.env.example

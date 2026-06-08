@@ -45,6 +45,25 @@ _HOP_BY_HOP_HEADERS = {
 _BLOCKED_PROXY_PATH_PREFIXES = ("/internal/export", "/internal/archive")
 _INTERNAL_HEADER_PREFIXES = ("x-chutes-",)
 
+# Inbound proxy/forwarding headers describing OUR ingress chain (Vercel ->
+# this proxy). They must never leak to the upstream Chutes gateway: the gateway
+# routes `*.chutes.ai` by the forwarded host, so passing
+# `X-Forwarded-Host: research-data-opt-in-proxy.chutes.ai` upstream makes it try
+# to resolve this proxy's own hostname as a chute and respond
+# `404 No matching chute found!`. The real client IP is already conveyed to
+# upstream via the managed `X-Chutes-RealIP` header, so dropping these is safe.
+_STRIPPED_FORWARD_HEADERS = {
+    "forwarded",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-for",
+    "x-forwarded-server",
+    "x-real-ip",
+}
+# Vercel-internal request headers that should never be forwarded to upstream.
+_STRIPPED_FORWARD_HEADER_PREFIXES = ("x-vercel-",)
+
 
 
 def create_proxy_router() -> APIRouter:
@@ -427,6 +446,13 @@ def _build_forward_headers(
         if key_lower in _HOP_BY_HOP_HEADERS:
             continue
         if key_lower in {"host", "content-length"}:
+            continue
+        if key_lower in _STRIPPED_FORWARD_HEADERS:
+            continue
+        if any(
+            key_lower.startswith(prefix)
+            for prefix in _STRIPPED_FORWARD_HEADER_PREFIXES
+        ):
             continue
         if key_lower in managed_headers:
             continue
