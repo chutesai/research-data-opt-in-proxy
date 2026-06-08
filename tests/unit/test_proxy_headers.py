@@ -54,6 +54,49 @@ def test_build_forward_headers_strips_hop_by_hop():
 
 
 @pytest.mark.unit
+def test_build_forward_headers_strips_ingress_forwarding_headers():
+    """Inbound forwarding/infra headers must NOT leak to the upstream gateway.
+
+    Regression test: the Chutes gateway routes ``*.chutes.ai`` by the forwarded
+    host. Leaking ``X-Forwarded-Host: research-data-opt-in-proxy.chutes.ai``
+    upstream made it resolve this proxy's own hostname as a chute and return
+    ``404 No matching chute found!``.
+    """
+
+    class FakeRequest:
+        class headers:
+            raw = [
+                (b"authorization", b"Bearer secret"),
+                (b"x-forwarded-host", b"research-data-opt-in-proxy.chutes.ai"),
+                (b"x-forwarded-proto", b"https"),
+                (b"x-forwarded-for", b"198.51.100.9"),
+                (b"x-forwarded-port", b"443"),
+                (b"x-forwarded-server", b"vercel"),
+                (b"x-real-ip", b"198.51.100.9"),
+                (b"forwarded", b"for=198.51.100.9;host=research-data-opt-in-proxy.chutes.ai"),
+                (b"x-vercel-id", b"iad1::abc"),
+                (b"x-vercel-forwarded-for", b"198.51.100.9"),
+                (b"x-custom", b"keep-me"),
+            ]
+
+    result = _build_forward_headers(FakeRequest(), managed_headers=frozenset())
+    keys = {k.lower() for k, _ in result}
+
+    assert "x-forwarded-host" not in keys
+    assert "x-forwarded-proto" not in keys
+    assert "x-forwarded-for" not in keys
+    assert "x-forwarded-port" not in keys
+    assert "x-forwarded-server" not in keys
+    assert "x-real-ip" not in keys
+    assert "forwarded" not in keys
+    assert "x-vercel-id" not in keys
+    assert "x-vercel-forwarded-for" not in keys
+    # Non-forwarding headers are still passed through untouched.
+    assert "authorization" in keys
+    assert "x-custom" in keys
+
+
+@pytest.mark.unit
 def test_headers_to_multimap_strips_sensitive():
     """Sensitive headers are completely omitted (not redacted) from the multimap."""
     headers = _FakeHeaders([
