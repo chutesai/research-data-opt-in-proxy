@@ -45,6 +45,38 @@ class RawHTTPRecord:
 
 
 @dataclass(slots=True)
+class StreamErrorRecord:
+    """An upstream failure that is intentionally NOT persisted to
+    raw_http_records (aborted/incomplete stream, non-2xx, or unreachable
+    upstream). Stored in the separate stream_error_records table so the
+    derankableError-class failures OpenRouter counts become visible, with miner
+    correlation from the chutes trace. Carries no prompt text — only a
+    non-sensitive request_summary."""
+
+    request_id: UUID
+    correlation_id: UUID | None
+    created_at: datetime
+    method: str
+    path: str
+    upstream_url: str
+    model: str | None
+    is_stream: bool
+    response_status: int | None
+    failure_kind: str
+    error: str | None
+    duration_ms: int
+    client_ip: str | None
+    bytes_received: int | None
+    upstream_invocation_id: str | None
+    target_instance_id: str | None
+    target_uid: int | None
+    target_hotkey: str | None
+    target_coldkey: str | None
+    chutes_trace: dict[str, Any]
+    request_summary: dict[str, Any] | None
+
+
+@dataclass(slots=True)
 class UsageTraceCandidate:
     request_id: UUID
     observed_at: datetime

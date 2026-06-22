@@ -13,9 +13,13 @@ from app.recorder import NoopRecorder
 class _SpyRecorder:
     def __init__(self):
         self.calls: list[tuple[object, object]] = []
+        self.error_calls: list[object] = []
 
     async def record(self, raw_record, trace_candidate):
         self.calls.append((raw_record, trace_candidate))
+
+    async def record_stream_error(self, error_record):
+        self.error_calls.append(error_record)
 
 
 def _recording_settings(**overrides) -> Settings:
@@ -34,8 +38,9 @@ def _recording_settings(**overrides) -> Settings:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_upstream_transport_error_is_not_recorded():
-    """When upstream is unreachable, the proxy returns 502 without calling the recorder."""
+async def test_upstream_transport_error_recorded_as_stream_error_only():
+    """When upstream is unreachable, the proxy returns 502, does NOT write to
+    raw_http_records, but DOES capture a stream_error_records entry."""
     recorder = _SpyRecorder()
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -64,13 +69,31 @@ async def test_upstream_transport_error_is_not_recorded():
 
     assert resp.status_code == 502
     assert resp.json()["error"] == "upstream_request_failed"
+    # The Harvard dataset (raw_http_records) is untouched.
     assert recorder.calls == []
+    # But the failure is now visible in the separate error table.
+    assert len(recorder.error_calls) == 1
+    err = recorder.error_calls[0]
+    assert err.failure_kind == "upstream_unreachable"
+    assert err.response_status is None
+    assert err.model == "test-model"
+    assert err.request_summary == {
+        "model": "test-model",
+        "stream": False,
+        "message_count": 1,
+        "has_tools": False,
+        "tool_count": None,
+        "max_tokens": None,
+        "temperature": None,
+        "top_p": None,
+    }
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_upstream_http_error_response_is_not_recorded():
-    """Upstream 4xx/5xx responses are passed through without calling the recorder."""
+async def test_upstream_http_error_response_recorded_as_stream_error_only():
+    """Upstream 4xx/5xx responses are passed through, NOT written to
+    raw_http_records, but captured in stream_error_records."""
     recorder = _SpyRecorder()
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -104,6 +127,42 @@ async def test_upstream_http_error_response_is_not_recorded():
     assert resp.status_code == 429
     assert resp.json()["error"] == "rate_limit"
     assert recorder.calls == []
+    assert len(recorder.error_calls) == 1
+    err = recorder.error_calls[0]
+    assert err.failure_kind == "upstream_error_status"
+    assert err.response_status == 429
+    assert err.is_stream is False
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_stream_error_recording_can_be_disabled():
+    """With enable_stream_error_recording=False, failures are not captured."""
+    recorder = _SpyRecorder()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Connection refused")
+
+    transport = httpx.MockTransport(handler)
+    app = create_app(
+        _recording_settings(enable_stream_error_recording=False),
+        upstream_transport=transport,
+        recorder_override=recorder,
+    )
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={"model": "m", "messages": [{"role": "user", "content": "Hi"}]},
+            )
+
+    assert resp.status_code == 502
+    assert recorder.calls == []
+    assert recorder.error_calls == []
 
 
 @pytest.mark.integration
