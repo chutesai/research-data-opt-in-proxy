@@ -9,7 +9,7 @@ import asyncpg
 import orjson
 
 from app.config import Settings
-from app.models import RawHTTPRecord, UsageTraceCandidate
+from app.models import RawHTTPRecord, StreamErrorRecord, UsageTraceCandidate
 from app.object_storage import ObjectStorage
 
 
@@ -34,6 +34,46 @@ class PostgresRecorder:
 
         if self.settings.enable_qwen_trace_recording and trace_candidate is not None:
             await self._record_trace(trace_candidate)
+
+    async def record_stream_error(self, record: StreamErrorRecord) -> None:
+        if not self.settings.enable_stream_error_recording:
+            return
+        await self.pool.execute(
+            """
+            INSERT INTO stream_error_records (
+                request_id, correlation_id, created_at, method, path, upstream_url,
+                model, is_stream, response_status, failure_kind, error, duration_ms,
+                client_ip, bytes_received, upstream_invocation_id, target_instance_id,
+                target_uid, target_hotkey, target_coldkey, chutes_trace, request_summary
+            ) VALUES (
+                $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21::jsonb
+            )
+            ON CONFLICT (request_id) DO NOTHING
+            """,
+            record.request_id,
+            record.correlation_id,
+            record.created_at,
+            record.method,
+            record.path,
+            record.upstream_url,
+            record.model,
+            record.is_stream,
+            record.response_status,
+            record.failure_kind,
+            record.error,
+            record.duration_ms,
+            record.client_ip,
+            record.bytes_received,
+            record.upstream_invocation_id,
+            record.target_instance_id,
+            record.target_uid,
+            record.target_hotkey,
+            record.target_coldkey,
+            orjson.dumps(record.chutes_trace).decode("utf-8"),
+            orjson.dumps(record.request_summary).decode("utf-8")
+            if record.request_summary is not None
+            else None,
+        )
 
     async def _record_raw_http(self, record: RawHTTPRecord) -> None:
         original_request_body = bytes(record.request_body)
@@ -352,4 +392,7 @@ def _truncate_bytes(payload: bytes, max_bytes: int) -> bytes:
 
 class NoopRecorder:
     async def record(self, raw_record: RawHTTPRecord, trace_candidate: UsageTraceCandidate | None):
+        return None
+
+    async def record_stream_error(self, record: StreamErrorRecord):
         return None

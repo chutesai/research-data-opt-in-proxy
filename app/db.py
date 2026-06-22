@@ -134,6 +134,39 @@ CREATE TABLE IF NOT EXISTS anon_usage_traces (
 CREATE INDEX IF NOT EXISTS anon_usage_traces_request_id_idx ON anon_usage_traces (request_id);
 CREATE INDEX IF NOT EXISTS anon_usage_traces_created_at_idx ON anon_usage_traces (created_at DESC);
 CREATE INDEX IF NOT EXISTS anon_usage_traces_chat_id_idx ON anon_usage_traces (chat_id);
+
+-- Upstream failures intentionally excluded from raw_http_records (aborted /
+-- incomplete streams, non-2xx, unreachable upstream). Separate table so the
+-- Harvard dataset and its export pipeline are untouched. No prompt text is
+-- stored here, only a non-sensitive request_summary + miner correlation.
+CREATE TABLE IF NOT EXISTS stream_error_records (
+    request_id UUID PRIMARY KEY,
+    correlation_id UUID,
+    created_at TIMESTAMPTZ NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    upstream_url TEXT NOT NULL,
+    model TEXT,
+    is_stream BOOLEAN NOT NULL,
+    response_status INTEGER,
+    failure_kind TEXT NOT NULL,
+    error TEXT,
+    duration_ms INTEGER NOT NULL,
+    client_ip TEXT,
+    bytes_received INTEGER,
+    upstream_invocation_id TEXT,
+    target_instance_id TEXT,
+    target_uid INTEGER,
+    target_hotkey TEXT,
+    target_coldkey TEXT,
+    chutes_trace JSONB NOT NULL DEFAULT '{}'::jsonb,
+    request_summary JSONB
+);
+
+CREATE INDEX IF NOT EXISTS stream_error_records_created_at_idx ON stream_error_records (created_at DESC);
+CREATE INDEX IF NOT EXISTS stream_error_records_model_idx ON stream_error_records (model);
+CREATE INDEX IF NOT EXISTS stream_error_records_failure_kind_idx ON stream_error_records (failure_kind);
+CREATE INDEX IF NOT EXISTS stream_error_records_target_hotkey_idx ON stream_error_records (target_hotkey);
 """
 
 
@@ -168,6 +201,7 @@ async def cleanup_old_records(pool: asyncpg.Pool, retention_days: int) -> dict[s
             for table, col in [
                 ("raw_http_records", "created_at"),
                 ("anon_usage_traces", "created_at"),
+                ("stream_error_records", "created_at"),
             ]:
                 tag = await conn.execute(
                     f"DELETE FROM {table} WHERE {col} < NOW() - INTERVAL '{int(retention_days)} days'"

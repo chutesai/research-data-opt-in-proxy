@@ -43,6 +43,10 @@ class Settings(BaseSettings):
 
     enable_raw_http_recording: bool = True
     enable_qwen_trace_recording: bool = False
+    # Record upstream failures (aborted/incomplete streams, non-2xx, unreachable
+    # upstream) into the SEPARATE stream_error_records table. Additive and
+    # independent of raw_http_records — does not touch the Harvard dataset.
+    enable_stream_error_recording: bool = True
     archive_on_ingest: bool = False
 
     # A secret salt used for anonymized SipHash-2-4 token block hashes.

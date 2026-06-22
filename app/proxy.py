@@ -18,7 +18,7 @@ from app.chutes_trace import (
     extract_chutes_trace_metadata,
     unwrap_chutes_non_stream_body,
 )
-from app.models import RawHTTPRecord
+from app.models import RawHTTPRecord, StreamErrorRecord
 from app.response_storage import (
     StreamingResponseJsonBuilder,
     normalize_request_for_storage,
@@ -176,6 +176,23 @@ def create_proxy_router() -> APIRouter:
             )
             upstream_response = await container.http_client.send(upstream_request, stream=True)
         except httpx.RequestError as exc:
+            _spawn_stream_error_record(
+                request=request,
+                started_at=started_at,
+                completed_at=datetime.now(timezone.utc),
+                request_id=request_id,
+                correlation_id=correlation_id,
+                request_json=request_json,
+                client_ip=client_ip,
+                path=request.url.path,
+                upstream_url=upstream_url,
+                is_stream=bool(isinstance(request_payload, dict) and request_payload.get("stream") is True),
+                failure_kind="upstream_unreachable",
+                error=str(exc),
+                response_status=None,
+                bytes_received=None,
+                trace_metadata=None,
+            )
             return JSONResponse(
                 status_code=502,
                 content={
@@ -291,6 +308,26 @@ def create_proxy_router() -> APIRouter:
                 recorder=container.recorder,
                 raw_record=raw_record,
                 trace_candidate=trace_candidate,
+            )
+        else:
+            # Upstream returned a non-2xx; not stored in raw_http_records, so
+            # capture it as a failure for the error-rate analysis.
+            _spawn_stream_error_record(
+                request=request,
+                started_at=started_at,
+                completed_at=completed_at,
+                request_id=request_id,
+                correlation_id=correlation_id,
+                request_json=request_json,
+                client_ip=client_ip,
+                path=request.url.path,
+                upstream_url=upstream_url,
+                is_stream=False,
+                failure_kind="upstream_error_status",
+                error=None,
+                response_status=upstream_response.status_code,
+                bytes_received=len(response_body),
+                trace_metadata=trace_metadata,
             )
 
         response_headers = _filter_response_headers(
@@ -418,6 +455,33 @@ def _build_streaming_response(
                     raw_record=raw_record,
                     trace_candidate=trace_candidate,
                 )
+            else:
+                # The exchange was intentionally NOT stored in raw_http_records
+                # (aborted/incomplete stream, or upstream non-2xx). Capture it
+                # separately so the failures OpenRouter counts become visible.
+                if stream_error is not None:
+                    failure_kind = "stream_aborted"
+                elif not _should_record_upstream_result(upstream_response.status_code):
+                    failure_kind = "upstream_error_status"
+                else:
+                    failure_kind = "incomplete_no_payload"
+                _spawn_stream_error_record(
+                    request=request,
+                    started_at=started_at,
+                    completed_at=completed_at,
+                    request_id=request_id,
+                    correlation_id=correlation_id,
+                    request_json=request_json,
+                    client_ip=client_ip,
+                    path=request.url.path,
+                    upstream_url=upstream_url,
+                    is_stream=True,
+                    failure_kind=failure_kind,
+                    error=stream_error,
+                    response_status=upstream_response.status_code,
+                    bytes_received=response_body_size_bytes,
+                    trace_metadata=trace_metadata,
+                )
 
     response_headers = _filter_response_headers(
         upstream_response.headers,
@@ -535,3 +599,103 @@ def _as_optional_str(value) -> str | None:
     if isinstance(value, str):
         return value
     return None
+
+
+def _as_optional_int(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    return None
+
+
+def _request_summary(request_json) -> dict | None:
+    """Non-sensitive request params for failure diagnostics. Deliberately omits
+    prompt/messages content — only shapes/knobs useful to characterise which
+    requests fail."""
+    if not isinstance(request_json, dict):
+        return None
+    messages = request_json.get("messages")
+    tools = request_json.get("tools")
+    max_tokens = request_json.get("max_tokens")
+    temperature = request_json.get("temperature")
+    top_p = request_json.get("top_p")
+    return {
+        "model": request_json.get("model") if isinstance(request_json.get("model"), str) else None,
+        "stream": bool(request_json.get("stream")),
+        "message_count": len(messages) if isinstance(messages, list) else None,
+        "has_tools": bool(tools),
+        "tool_count": len(tools) if isinstance(tools, list) else None,
+        "max_tokens": max_tokens if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) else None,
+        "temperature": temperature if isinstance(temperature, (int, float)) and not isinstance(temperature, bool) else None,
+        "top_p": top_p if isinstance(top_p, (int, float)) and not isinstance(top_p, bool) else None,
+    }
+
+
+async def _safe_record_error(recorder, error_record) -> None:
+    try:
+        await recorder.record_stream_error(error_record)
+    except Exception as exc:  # pragma: no cover - defensive path
+        logger.exception("Failed to record stream error: %s", exc)
+
+
+def _spawn_stream_error_record(
+    *,
+    request: Request,
+    started_at: datetime,
+    completed_at: datetime,
+    request_id,
+    correlation_id,
+    request_json,
+    client_ip: str | None,
+    path: str,
+    upstream_url: str,
+    is_stream: bool,
+    failure_kind: str,
+    error: str | None,
+    response_status: int | None,
+    bytes_received: int | None,
+    trace_metadata: dict | None,
+) -> None:
+    """Best-effort capture of an upstream failure into stream_error_records.
+    Never raises into the request path: any failure is swallowed so the client
+    response and the existing recording flow are completely unaffected."""
+    try:
+        container = request.app.state.container
+        if not container.settings.enable_stream_error_recording:
+            return
+        trace = trace_metadata if isinstance(trace_metadata, dict) else {}
+        model = (
+            request_json.get("model")
+            if isinstance(request_json, dict) and isinstance(request_json.get("model"), str)
+            else None
+        )
+        error_record = StreamErrorRecord(
+            request_id=request_id,
+            correlation_id=correlation_id,
+            created_at=started_at,
+            method=request.method,
+            path=path,
+            upstream_url=upstream_url,
+            model=model,
+            is_stream=is_stream,
+            response_status=response_status,
+            failure_kind=failure_kind,
+            error=error[:4000] if isinstance(error, str) else None,
+            duration_ms=_duration_ms(started_at, completed_at),
+            client_ip=client_ip,
+            bytes_received=bytes_received,
+            upstream_invocation_id=_as_optional_str(trace.get("upstream_invocation_id")),
+            target_instance_id=_as_optional_str(trace.get("target_instance_id")),
+            target_uid=_as_optional_int(trace.get("target_uid")),
+            target_hotkey=_as_optional_str(trace.get("target_hotkey")),
+            target_coldkey=_as_optional_str(trace.get("target_coldkey")),
+            chutes_trace=trace,
+            request_summary=_request_summary(request_json),
+        )
+        task = asyncio.create_task(_safe_record_error(container.recorder, error_record))
+        pending_tasks = container.pending_tasks
+        pending_tasks.add(task)
+        task.add_done_callback(pending_tasks.discard)
+    except Exception as exc:  # pragma: no cover - defensive path
+        logger.exception("Failed to spawn stream error record: %s", exc)
