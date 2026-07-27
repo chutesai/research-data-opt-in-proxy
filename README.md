@@ -105,7 +105,7 @@ Required:
 
 Production note:
 - The service now uses self-hosted Postgres 16 on Hetzner instead of Neon.
-- Remote deployments should use the shared `old_sandy` PgBouncer endpoint on port `6432`.
+- Remote deployments should use the shared `own_postgres` PgBouncer endpoint on port `6432`.
 - Neon stays online only as rollback safety until final sign-off.
 
 Main:
